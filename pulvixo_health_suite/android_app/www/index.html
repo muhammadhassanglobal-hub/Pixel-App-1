@@ -1212,15 +1212,10 @@ function processBackFingerScanFrame(frame, nowMs) {
   document.getElementById("gateReadout").textContent = "Gate: SCANNING PULSE";
 
   const cleanG = unsatCnt > 10 ? (unsatGreenSum / unsatCnt) : meanG;
-  let opticalPulseRaw;
-  if (meanR >= 236) {
-    opticalPulseRaw = -(cleanG + 0.25 * meanB);
-  } else {
-    const chromRed = (meanR / (meanR + cleanG + meanB + 1e-3)) * 120.0;
-    opticalPulseRaw = chromRed - 0.55 * cleanG;
-  }
+  // Continuous optical signal (NO threshold jump around meanR=236)
+  const opticalPulseRaw = -(meanR * 0.45 + cleanG * 0.55);
 
-  fingerSamples.push({ t: nowMs, raw: opticalPulseRaw, bvp: 0 });
+  fingerSamples.push({ t: nowMs, r: meanR, g: cleanG, b: meanB, raw: opticalPulseRaw, bvp: 0 });
 
   const winDetrend = Math.max(8, Math.round(measuredFps * 0.85));
   const n = fingerSamples.length;
@@ -1255,60 +1250,109 @@ function processBackFingerScanFrame(frame, nowMs) {
 }
 
 function evaluateFinalCardiacScan(samples) {
-  if (!samples || samples.length < 110) {
-    return { ok: false, reason: " Optical frames kam mile. Try Again daba kar ungli lens par barabar rakhein." };
+  if (!samples || samples.length < 90) {
+    return { ok: false, reason: "Optical frames kam mile. Try Again daba kar ungli lens par barabar rakhein." };
   }
 
-  // Discard first 1.2s of finger placement settling artifact for higher clinical precision
+  // Discard first 1.2s of finger placement settling artifact
   const trimCount = Math.min(Math.floor(samples.length * 0.15), Math.round(measuredFps * 1.2));
   const cleanBuf = samples.slice(trimCount);
   const N = cleanBuf.length;
   const durSec = (cleanBuf[N - 1].t - cleanBuf[0].t) / 1000;
-  if (durSec < 5.5) {
+  if (durSec < 5.0) {
     return { ok: false, reason: "Scan ka waqt mukammal nahi hua. Try Again daba kar dobara scan karein." };
   }
   const fs = (N - 1) / durSec;
 
-  const sig = cleanBuf.map(s => s.bvp);
-  let mean = 0;
-  for (let i = 0; i < N; i++) mean += sig[i];
-  mean /= N;
-
-  const centered = new Float64Array(N);
-  let energy = 0;
-  for (let i = 0; i < N; i++) {
-    centered[i] = sig[i] - mean;
-    energy += centered[i] * centered[i];
+  function bandpassZeroPhase(rawArr) {
+    const n = rawArr.length;
+    // 1) Remove slow baseline drift via centered ~0.75s moving average
+    const halfWin = Math.max(4, Math.round(fs * 0.38));
+    const det = new Float64Array(n);
+    const prefix = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + rawArr[i];
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, i - halfWin);
+      const b = Math.min(n, i + halfWin + 1);
+      det[i] = rawArr[i] - (prefix[b] - prefix[a]) / (b - a);
+    }
+    // 2) Light zero-phase low-pass (2 passes of 3-point binomial) to suppress camera noise
+    let cur = det;
+    for (let p = 0; p < 2; p++) {
+      const nxt = new Float64Array(n);
+      nxt[0] = cur[0];
+      nxt[n - 1] = cur[n - 1];
+      for (let i = 1; i < n - 1; i++) {
+        nxt[i] = 0.25 * cur[i - 1] + 0.5 * cur[i] + 0.25 * cur[i + 1];
+      }
+      cur = nxt;
+    }
+    // 3) Robust outlier clipping (MAD-based) so single finger-twitch cannot hide real heartbeats
+    const absVals = Array.from(cur, v => Math.abs(v)).sort((a, b) => a - b);
+    const mad = absVals[Math.floor(absVals.length * 0.5)] || 1e-6;
+    const clipLim = Math.max(mad * 4.5, 1e-5);
+    let mean = 0;
+    for (let i = 0; i < n; i++) {
+      if (cur[i] > clipLim) cur[i] = clipLim;
+      else if (cur[i] < -clipLim) cur[i] = -clipLim;
+      mean += cur[i];
+    }
+    mean /= n;
+    let energy = 0;
+    for (let i = 0; i < n; i++) {
+      cur[i] -= mean;
+      energy += cur[i] * cur[i];
+    }
+    const std = Math.sqrt(energy / n);
+    return { sig: cur, std: std };
   }
-  const std = Math.sqrt(energy / N);
-  if (std < 0.012) {
+
+  // Evaluate Red, Green, and Blended channels — pick the cleanest PPG channel automatically
+  const candidates = [
+    cleanBuf.map(s => -(s.g !== undefined ? s.g : s.raw)),
+    cleanBuf.map(s => -(s.r !== undefined ? s.r : s.raw)),
+    cleanBuf.map(s => -(s.r !== undefined && s.g !== undefined ? (0.45 * s.r + 0.55 * s.g) : s.raw))
+  ];
+
+  const minLag = Math.max(4, Math.floor(fs * 0.34));
+  const maxLag = Math.min(Math.floor(N * 0.65), Math.ceil(fs * 1.38));
+
+  let bestChan = null;
+  for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+    const bp = bandpassZeroPhase(candidates[cIdx]);
+    if (bp.std < 0.004) continue;
+    let bestLag = -1, bestCorr = -1;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let num = 0, d1 = 0, d2 = 0;
+      const lim = N - lag;
+      for (let i = 0; i < lim; i++) {
+        const a = bp.sig[i], b = bp.sig[i + lag];
+        num += a * b; d1 += a * a; d2 += b * b;
+      }
+      const corr = num / (Math.sqrt(d1 * d2) + 1e-8);
+      if (corr > bestCorr) { bestCorr = corr; bestLag = lag; }
+    }
+    if (!bestChan || bestCorr > bestChan.bestCorr) {
+      bestChan = { sig: bp.sig, std: bp.std, bestLag: bestLag, bestCorr: bestCorr };
+    }
+  }
+
+  if (!bestChan || bestChan.std < 0.004) {
     return { ok: false, reason: "Pulse signal bohot kamzor tha (shayad ungli zoor se dabayi gayi ya galat lens par thi). Ungli HALKI rakhein ya 🔄 Lens badal kar Try Again karein." };
   }
 
-  const minLag = Math.max(4, Math.floor(fs * 0.34));
-  const maxLag = Math.min(Math.floor(N * 0.65), Math.ceil(fs * 1.36));
-  let bestLag = -1, bestCorr = -1;
-
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    let num = 0, d1 = 0, d2 = 0;
-    const lim = N - lag;
-    for (let i = 0; i < lim; i++) {
-      const a = centered[i], b = centered[i + lag];
-      num += a * b; d1 += a * a; d2 += b * b;
-    }
-    const corr = num / (Math.sqrt(d1 * d2) + 1e-8);
-    if (corr > bestCorr) { bestCorr = corr; bestLag = lag; }
-  }
-
-  if (bestLag < 0 || bestCorr < 0.18) {
+  if (bestChan.bestLag < 0 || bestChan.bestCorr < 0.14) {
     return { ok: false, reason: "Ungli hilne ki wajah se saaf heartbeat rhythm lock nahi ho saki. Haath table par rakh kar Try Again dabayein." };
   }
 
+  const centered = bestChan.sig;
+  const std = bestChan.std;
+  const bestLag = bestChan.bestLag;
   const acPeriodMs = (bestLag / fs) * 1000;
   const acBpm = 60000 / acPeriodMs;
 
-  const minPeakDist = Math.max(4, Math.floor(bestLag * 0.64));
-  const ampThresh = std * 0.26;
+  const minPeakDist = Math.max(4, Math.floor(bestLag * 0.58));
+  const ampThresh = std * 0.18;
   const peakTimes = [];
   let lastPeakIdx = -minPeakDist;
 
@@ -1333,21 +1377,21 @@ function evaluateFinalCardiacScan(samples) {
     const rr = peakTimes[i] - peakTimes[i - 1];
     if (rr >= 340 && rr <= 1450) rawRR.push(rr);
   }
-  if (rawRR.length < 4) {
+  if (rawRR.length < 3) {
     return { ok: false, reason: "Mukammal heartbeats detect nahi ho sakeen. Ungli lens aur flash dono par halki rakh kar Try Again karein." };
   }
 
   const sortedRR = rawRR.slice().sort((a, b) => a - b);
   const medRR = sortedRR[Math.floor(sortedRR.length / 2)];
-  const cleanNN = rawRR.filter(rr => Math.abs(rr - medRR) <= medRR * 0.25);
+  const cleanNN = rawRR.filter(rr => Math.abs(rr - medRR) <= medRR * 0.28);
 
-  if (cleanNN.length < 3) {
+  if (cleanNN.length < 2) {
     return { ok: false, reason: "Scan ke dauran movement zyada thi. Ungli bilkul still rakh kar Try Again karein." };
   }
 
   const meanIBI = cleanNN.reduce((a, b) => a + b, 0) / cleanNN.length;
   const peakBpm = 60000 / meanIBI;
-  const finalHr = Math.round(Math.abs(peakBpm - acBpm) < 12 ? (peakBpm * 0.65 + acBpm * 0.35) : acBpm);
+  const finalHr = Math.round(Math.abs(peakBpm - acBpm) < 14 ? (peakBpm * 0.65 + acBpm * 0.35) : acBpm);
   const finalIbi = Math.round(60000 / Math.max(40, finalHr));
 
   let varSum = 0;
@@ -1361,8 +1405,8 @@ function evaluateFinalCardiacScan(samples) {
   }
   const rmssd = Math.max(7.0, Math.min(130.0, diffCnt > 0 ? Math.sqrt(diffSqSum / diffCnt) : sdnn * 0.85));
 
-  const mad = cleanNN.reduce((acc, v) => acc + Math.abs(v - medRR), 0) / cleanNN.length;
-  const regPct = Math.max(65.0, Math.min(99.6, 100 - (mad / medRR) * 105));
+  const madRR = cleanNN.reduce((acc, v) => acc + Math.abs(v - medRR), 0) / cleanNN.length;
+  const regPct = Math.max(65.0, Math.min(99.6, 100 - (madRR / medRR) * 105));
 
   return {
     ok: true,
