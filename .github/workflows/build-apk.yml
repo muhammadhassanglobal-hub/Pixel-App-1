@@ -36,13 +36,21 @@ jobs:
             exit 1
           fi
 
-      - name: Install Capacitor 6 & Generate Android Project
+      - name: Set Clean Package ID & Generate Android Project
         working-directory: ${{ steps.locate.outputs.dir }}
         run: |
+          python3 - << 'EOF'
+          import json
+          with open("capacitor.config.json", "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          cfg["appId"] = "com.pulvixo.v4"
+          cfg["appName"] = "Pulvixo"
+          with open("capacitor.config.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+          EOF
           npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0
-          if [ ! -d "android" ]; then
-            npx cap add android
-          fi
+          rm -rf android
+          npx cap add android
           npx cap sync android
 
       - name: Inject Camera, Flashlight & Cleartext Permissions
@@ -51,13 +59,13 @@ jobs:
           python3 - << 'EOF'
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r", encoding="utf-8") as f:
-              xml = f.read()
+              xml = [invalid URL]()
 
           perms = [
-              '<uses-permission android:name="android.permission.CAMERA" />',
+              '<uses-permission android:name="[invalid URL]" />',
               '<uses-permission android:name="android.permission.FLASHLIGHT" />',
               '<uses-permission android:name="android.permission.INTERNET" />',
-              '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+              '<uses-feature android:name="[invalid URL]" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.front" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.flash" android:required="false" />',
           ]
@@ -71,7 +79,6 @@ jobs:
 
           with open(manifest_path, "w", encoding="utf-8") as f:
               f.write(xml)
-          print("AndroidManifest.xml updated.")
           EOF
 
       - name: Apply Custom Pulvixo App Icons Safely
@@ -91,16 +98,50 @@ jobs:
             done
           fi
 
-      - name: Build Signed Release APK
+      - name: Configure Native Gradle Release Signing & Build APK
         working-directory: ${{ steps.locate.outputs.dir }}/android
         run: |
+          keytool -genkeypair -v \
+            -keystore app/pulvixo-release.keystore \
+            -storetype PKCS12 \
+            -alias pulvixo \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass pulvixo123 \
+            -keypass pulvixo123 \
+            -dname "CN=Pulvixo, OU=Health, O=Pulvixo, L=City, S=State, C=PK"
+
+          python3 - << 'EOF'
+          gradle_path = "app/build.gradle"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              gradle = [invalid URL]()
+
+          signing_block = """    signingConfigs {
+        release {
+            storeFile file("pulvixo-release.keystore")
+            storePassword "pulvixo123"
+            keyAlias "pulvixo"
+            keyPassword "pulvixo123"
+        }
+    }
+    buildTypes {"""
+
+          assert "buildTypes {" in gradle, "buildTypes block not found"
+          gradle = gradle.replace("buildTypes {", signing_block, 1)
+          gradle = gradle.replace("minifyEnabled false", "signingConfig signingConfigs.release\n            minifyEnabled false", 1)
+          gradle = gradle.replace("versionCode 1", "versionCode 400", 1)
+          gradle = gradle.replace('versionName "1.0"', 'versionName "4.0.0"', 1)
+
+          with open(gradle_path, "w", encoding="utf-8") as f:
+              f.write(gradle)
+          EOF
+
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
-          keytool -genkey -v -keystore pulvixo-release.keystore -alias pulvixo -keyalg RSA -keysize 2048 -validity 10000 -storepass pulvixo123 -keypass pulvixo123 -dname "CN=Pulvixo, OU=Health, O=Pulvixo, L=City, S=State, C=PK"
+          cp app/build/outputs/apk/release/app-release.apk ../Pulvixo-v4-signed.apk
           BUILD_TOOLS=$(ls -d ${ANDROID_HOME}/build-tools/* | sort -V | tail -n 1)
-          "${BUILD_TOOLS}/zipalign" -v -p 4 app/build/outputs/apk/release/app-release-unsigned.apk app-release-aligned.apk
-          "${BUILD_TOOLS}/apksigner" sign --ks pulvixo-release.keystore --ks-pass pass:pulvixo123 --key-pass pass:pulvixo123 --out ../Pulvixo-v4-signed.apk app-release-aligned.apk
-          "${BUILD_TOOLS}/apksigner" verify ../Pulvixo-v4-signed.apk
+          "${BUILD_TOOLS}/apksigner" verify --verbose ../Pulvixo-v4-signed.apk
 
       - name: Upload Pulvixo-v4-signed.apk
         uses: actions/upload-artifact@v4
