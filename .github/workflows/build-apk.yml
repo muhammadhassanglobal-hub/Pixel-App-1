@@ -59,13 +59,13 @@ jobs:
           python3 - << 'EOF'
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r", encoding="utf-8") as f:
-              xml = [invalid URL]()
+              xml = f.read()
 
           perms = [
-              '<uses-permission android:name="[invalid URL]" />',
+              '<uses-permission android:name="android.permission.CAMERA" />',
               '<uses-permission android:name="android.permission.FLASHLIGHT" />',
               '<uses-permission android:name="android.permission.INTERNET" />',
-              '<uses-feature android:name="[invalid URL]" android:required="false" />',
+              '<uses-feature android:name="android.hardware.camera" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.front" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.flash" android:required="false" />',
           ]
@@ -79,6 +79,7 @@ jobs:
 
           with open(manifest_path, "w", encoding="utf-8") as f:
               f.write(xml)
+          print("AndroidManifest.xml updated.")
           EOF
 
       - name: Apply Custom Pulvixo App Icons Safely
@@ -115,17 +116,20 @@ jobs:
           python3 - << 'EOF'
           gradle_path = "app/build.gradle"
           with open(gradle_path, "r", encoding="utf-8") as f:
-              gradle = [invalid URL]()
+              gradle = f.read()
 
-          signing_block = """    signingConfigs {
-        release {
-            storeFile file("pulvixo-release.keystore")
-            storePassword "pulvixo123"
-            keyAlias "pulvixo"
-            keyPassword "pulvixo123"
-        }
-    }
-    buildTypes {"""
+          signing_lines = [
+              '    signingConfigs {',
+              '        release {',
+              '            storeFile file("pulvixo-release.keystore")',
+              '            storePassword "pulvixo123"',
+              '            keyAlias "pulvixo"',
+              '            keyPassword "pulvixo123"',
+              '        }',
+              '    }',
+              '    buildTypes {',
+          ]
+          signing_block = "\n".join(signing_lines)
 
           assert "buildTypes {" in gradle, "buildTypes block not found"
           gradle = gradle.replace("buildTypes {", signing_block, 1)
@@ -135,6 +139,7 @@ jobs:
 
           with open(gradle_path, "w", encoding="utf-8") as f:
               f.write(gradle)
+          print("app/build.gradle updated with native release signingConfig.")
           EOF
 
           chmod +x gradlew
