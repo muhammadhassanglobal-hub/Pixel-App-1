@@ -1,0 +1,10 @@
+{
+  "appId": "com.pulvixo.app",
+  "appName": "Pulvixo",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  }
+}
