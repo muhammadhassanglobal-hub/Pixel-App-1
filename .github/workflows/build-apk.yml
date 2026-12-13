@@ -1,0 +1,109 @@
+name: Build Pulvixo Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Locate android_app Directory
+        id: locate
+        run: |
+          if [ -d "android_app" ]; then
+            echo "dir=android_app" >> "$GITHUB_OUTPUT"
+          elif [ -d "pulvixo_health_suite/android_app" ]; then
+            echo "dir=pulvixo_health_suite/android_app" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: android_app directory not found!"
+            exit 1
+          fi
+
+      - name: Install Capacitor 6 & Generate Android Project
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Inject Camera, Flashlight & Cleartext Permissions into AndroidManifest.xml
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          python3 - << 'EOF'
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              xml = f.read()
+
+          perms = [
+              '<uses-permission android:name="android.permission.CAMERA" />',
+              '<uses-permission android:name="android.permission.FLASHLIGHT" />',
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+              '<uses-feature android:name="android.hardware.camera.front" android:required="false" />',
+              '<uses-feature android:name="android.hardware.camera.flash" android:required="false" />',
+          ]
+          missing = [p for p in perms if p not in xml]
+          if missing:
+              xml = xml.replace("<application", "\n    ".join(missing) + "\n\n    <application", 1)
+
+          if 'android:usesCleartextTraffic="true"' not in xml:
+              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(xml)
+          EOF
+
+      - name: Apply Custom Pulvixo App Icons
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
+          for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            SRC="native_kotlin_shell/app/src/main/res/mipmap-${density}/ic_launcher.png"
+            DST_DIR="android/app/src/main/res/mipmap-${density}"
+            if [ -f "$SRC" ]; then
+              mkdir -p "$DST_DIR"
+              cp "$SRC" "${DST_DIR}/ic_launcher.png"
+              cp "$SRC" "${DST_DIR}/ic_launcher_round.png"
+              cp "$SRC" "${DST_DIR}/ic_launcher_foreground.png"
+            fi
+          done
+
+      - name: Build Debug APK with Gradle
+        working-directory: ${{ steps.locate.outputs.dir }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare Pulvixo APK Artifact
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Pulvixo-v4-debug.apk
+
+      - name: Upload Pulvixo-v4-debug.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pulvixo-v4-Android-APK
+          path: ${{ steps.locate.outputs.dir }}/Pulvixo-v4-debug.apk
+          retention-days: 30
