@@ -447,7 +447,7 @@
       <strong>Pulvixo Diagnostic Screening Report</strong>
       <div class="modal-actions">
         <button class="btn-primary" style="padding:8px 12px;font-size:12px;" onclick="exportReportPNG()">🖼 Save / Share .PNG Image</button>
-        <button class="btn-front" style="padding:8px 12px;font-size:12px;" onclick="window.print()">🖨 Print / PDF</button>
+        <button class="btn-front" style="padding:8px 12px;font-size:12px;" onclick="exportReportPrint()">🖨 Print / Share PDF</button>
         <button class="btn-back" style="padding:8px 12px;font-size:12px;" onclick="exportReportHTML()">💾 Save .HTML</button>
         <button class="btn-stop" style="padding:8px 12px;font-size:12px;" onclick="closeLabReport()">✖ Close</button>
       </div>
@@ -1122,6 +1122,7 @@ function processBackFingerScanFrame(frame, nowMs) {
 
   let sumR = 0, sumG = 0, sumB = 0, totalPx = 0;
   let unsatGreenSum = 0, unsatCnt = 0;
+  let redBlocks = 0, totalBlocks = 0;
   const blockLumas = [];
 
   for (let gy = 0; gy < gridN; gy++) {
@@ -1137,8 +1138,13 @@ function processBackFingerScanFrame(frame, nowMs) {
         }
       }
       if (bC > 0) {
+        totalBlocks++;
+        const bmR = bR / bC, bmG = bG / bC, bmB = bB / bC;
+        if (bmR >= 135 && bmR > bmG * 1.65 && bmR > bmB * 2.20 && bmB < 110) {
+          redBlocks++;
+        }
         sumR += bR; sumG += bG; sumB += bB; totalPx += bC;
-        blockLumas.push((bR * 0.3 + bG * 0.59 + bB * 0.11) / bC);
+        blockLumas.push(bmR * 0.3 + bmG * 0.59 + bmB * 0.11);
       }
     }
   }
@@ -1146,6 +1152,7 @@ function processBackFingerScanFrame(frame, nowMs) {
   const meanR = sumR / Math.max(1, totalPx);
   const meanG = sumG / Math.max(1, totalPx);
   const meanB = sumB / Math.max(1, totalPx);
+  const redCoverage = redBlocks / Math.max(1, totalBlocks);
 
   let edgeDiffSum = 0, edgePairs = 0;
   for (let i = 1; i < blockLumas.length; i++) {
@@ -1155,22 +1162,16 @@ function processBackFingerScanFrame(frame, nowMs) {
   const spatialEdge = edgeDiffSum / Math.max(1, edgePairs);
 
   document.getElementById("rgbReadout").textContent =
-    "RGB: " + Math.round(meanR) + "/" + Math.round(meanG) + "/" + Math.round(meanB);
+    "RGB: " + Math.round(meanR) + "/" + Math.round(meanG) + "/" + Math.round(meanB) + " | Cover: " + Math.round(redCoverage * 100) + "%";
 
-  const brightTorchFinger =
-    meanR >= 85 &&
-    meanR > meanB * 1.16 &&
-    (meanR >= meanG * 1.06 || (meanR >= 238 && meanG < 238 && meanB < 215)) &&
-    spatialEdge < 42;
-
-  const ambientFinger =
-    meanR >= 13 &&
-    meanR < 85 &&
-    meanR > meanG * 1.12 &&
-    meanR > meanB * 1.20 &&
-    spatialEdge < 15.5;
-
-  const isFingerNow = brightTorchFinger || ambientFinger;
+  // STRICT physics-based Finger-on-Lens + Flash gate (rejects walls, tables, rooms, and empty air)
+  const isFingerNow =
+    meanR >= 145 &&
+    meanR > meanG * 1.70 &&
+    meanR > meanB * 2.35 &&
+    meanB < 105 &&
+    redCoverage >= 0.80 &&
+    spatialEdge < 26;
 
   if (isFingerNow) {
     presenceHoldFrames = 6;
@@ -1337,11 +1338,11 @@ function evaluateFinalCardiacScan(samples) {
     }
   }
 
-  if (!bestChan || bestChan.std < 0.004) {
+  if (!bestChan || bestChan.std < 0.025) {
     return { ok: false, reason: "Pulse signal bohot kamzor tha (shayad ungli zoor se dabayi gayi ya galat lens par thi). Ungli HALKI rakhein ya 🔄 Lens badal kar Try Again karein." };
   }
 
-  if (bestChan.bestLag < 0 || bestChan.bestCorr < 0.14) {
+  if (bestChan.bestLag < 0 || bestChan.bestCorr < 0.30) {
     return { ok: false, reason: "Ungli hilne ki wajah se saaf heartbeat rhythm lock nahi ho saki. Haath table par rakh kar Try Again dabayein." };
   }
 
@@ -1377,7 +1378,7 @@ function evaluateFinalCardiacScan(samples) {
     const rr = peakTimes[i] - peakTimes[i - 1];
     if (rr >= 340 && rr <= 1450) rawRR.push(rr);
   }
-  if (rawRR.length < 3) {
+  if (rawRR.length < 4) {
     return { ok: false, reason: "Mukammal heartbeats detect nahi ho sakeen. Ungli lens aur flash dono par halki rakh kar Try Again karein." };
   }
 
@@ -1385,7 +1386,7 @@ function evaluateFinalCardiacScan(samples) {
   const medRR = sortedRR[Math.floor(sortedRR.length / 2)];
   const cleanNN = rawRR.filter(rr => Math.abs(rr - medRR) <= medRR * 0.28);
 
-  if (cleanNN.length < 2) {
+  if (cleanNN.length < 3) {
     return { ok: false, reason: "Scan ke dauran movement zyada thi. Ungli bilkul still rakh kar Try Again karein." };
   }
 
@@ -1444,10 +1445,25 @@ function processFrontFaceScanFrame(frame, nowMs) {
   const fy0 = Math.floor(h * 0.16), fy1 = Math.floor(h * 0.78);
 
   let skinPixels = 0, roiPixels = 0;
+  let leftSkin = 0, leftCnt = 0, rightSkin = 0, rightCnt = 0;
   let fR = 0, fG = 0, fB = 0;
-  let fhLumaSum = 0, fhCnt = 0;
-  let eyeLumaSum = 0, eyeCnt = 0;
+  let fhLumaSum = 0, fhOnlyCnt = 0, fhCnt = 0;
+  let eyeLumaSum = 0, eyeLumaSqSum = 0, eyeCnt = 0;
   let chestMotionY = 0, chestWeight = 0;
+  const midX = (fx0 + fx1) * 0.5;
+
+  function isStrictHumanSkin(r, g, b, luma) {
+    if (luma <= 35 || luma >= 242) return false;
+    const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    return (
+      cb >= 77 && cb <= 127 &&
+      cr >= 133 && cr <= 173 &&
+      r > 65 && g > 35 && b > 18 &&
+      r > g * 1.07 && r > b * 1.18 &&
+      (r - Math.min(g, b)) > 16
+    );
+  }
 
   for (let y = fy0; y < fy1; y += 2) {
     const relY = (y - fy0) / (fy1 - fy0);
@@ -1455,27 +1471,36 @@ function processFrontFaceScanFrame(frame, nowMs) {
       const idx = (y * w + x) * 4;
       const r = data[idx], g = data[idx + 1], b = data[idx + 2];
       const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-      const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-      const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
 
       roiPixels++;
-      const isSkin =
-        luma > 20 && luma < 248 &&
-        ((cb >= 68 && cb <= 144 && cr >= 122 && cr <= 186) ||
-         (r > g * 1.04 && g > b * 0.88 && (r - b) > 10));
-
+      const isSkin = isStrictHumanSkin(r, g, b, luma);
       if (isSkin) skinPixels++;
+      if (x < midX) { leftCnt++; if (isSkin) leftSkin++; }
+      else { rightCnt++; if (isSkin) rightSkin++; }
 
       if (relY >= 0.10 && relY <= 0.30) {
         fR += r; fG += g; fB += b;
-        fhLumaSum += luma; fhCnt++;
+        fhLumaSum += luma; fhOnlyCnt++; fhCnt++;
       }
-      if (relY >= 0.33 && relY <= 0.49) {
-        eyeLumaSum += luma; eyeCnt++;
+      if (relY >= 0.32 && relY <= 0.49) {
+        eyeLumaSum += luma; eyeLumaSqSum += luma * luma; eyeCnt++;
       }
       if (relY >= 0.52 && relY <= 0.74) {
         fR += r; fG += g; fB += b; fhCnt++;
       }
+    }
+  }
+
+  // Check outer frame corners to reject solid beige/brown walls filling the screen
+  let bgSkin = 0, bgTotal = 0;
+  for (let y = 0; y < h; y += 6) {
+    for (let x = 0; x < w; x += 6) {
+      if (x >= fx0 && x <= fx1 && y >= fy0 && y <= fy1) continue;
+      const idx = (y * w + x) * 4;
+      const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      bgTotal++;
+      if (isStrictHumanSkin(r, g, b, luma)) bgSkin++;
     }
   }
 
@@ -1489,13 +1514,27 @@ function processFrontFaceScanFrame(frame, nowMs) {
   }
 
   const skinRatio = skinPixels / Math.max(1, roiPixels);
-  const fhLuma = fhLumaSum / Math.max(1, fhCnt * 0.5);
+  const leftSkinRatio = leftSkin / Math.max(1, leftCnt);
+  const rightSkinRatio = rightSkin / Math.max(1, rightCnt);
+  const bgSkinRatio = bgSkin / Math.max(1, bgTotal);
+  const fhLuma = fhLumaSum / Math.max(1, fhOnlyCnt);
   const eyeLuma = eyeLumaSum / Math.max(1, eyeCnt);
+  const eyeVar = Math.max(0, (eyeLumaSqSum / Math.max(1, eyeCnt)) - (eyeLuma * eyeLuma));
+  const eyeStd = Math.sqrt(eyeVar);
+  const hasEyeFeatures = eyeStd >= 9.0 || (fhLuma - eyeLuma) >= 6.5;
+  const notFlatWall = !(bgSkinRatio > 0.62 && eyeStd < 13.0);
 
   document.getElementById("rgbReadout").textContent =
-    "Face Skin: " + Math.round(skinRatio * 100) + "% | Luma: " + Math.round(eyeLuma);
+    "Face Skin: " + Math.round(skinRatio * 100) + "% | EyeContrast: " + Math.round(eyeStd);
 
-  const faceDetectedNow = skinRatio >= 0.25 && eyeLuma > 16;
+  // STRICT face presence gate: requires centered human skin + real eye/brow structure + not a flat wall
+  const faceDetectedNow =
+    skinRatio >= 0.34 &&
+    leftSkinRatio >= 0.22 &&
+    rightSkinRatio >= 0.22 &&
+    eyeLuma > 24 &&
+    hasEyeFeatures &&
+    notFlatWall;
   if (faceDetectedNow) {
     presenceHoldFrames = 9;
     firstContactDone = true;
@@ -1969,6 +2008,59 @@ function renderHDReportCanvas() {
   return c;
 }
 
+function showReportStatus(msg, isOk) {
+  let el = document.getElementById("reportSaveStatus");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "reportSaveStatus";
+    el.style.cssText = "margin:8px 0 12px;padding:10px 12px;border-radius:8px;font-size:12.5px;font-weight:700;";
+    const body = document.querySelector("#reportModal .modal-body");
+    if (body) body.insertBefore(el, body.firstChild);
+  }
+  el.style.background = isOk ? "#dcfce7" : "#fef3c7";
+  el.style.color = isOk ? "#166534" : "#92400e";
+  el.style.border = isOk ? "1px solid #86efac" : "1px solid #fde68a";
+  el.textContent = msg;
+}
+
+async function saveAndShareNativeFile(fileName, base64OrText, isBase64, mimeType, shareTitle) {
+  const cap = window.Capacitor;
+  if (cap && cap.Plugins && cap.Plugins.Filesystem) {
+    try {
+      const writeOpts = {
+        path: fileName,
+        data: base64OrText,
+        directory: "CACHE"
+      };
+      if (!isBase64) writeOpts.encoding = "utf8";
+      const written = await cap.Plugins.Filesystem.writeFile(writeOpts);
+
+      // Also attempt saving a persistent copy into Documents folder
+      try {
+        const docOpts = { path: fileName, data: base64OrText, directory: "DOCUMENTS" };
+        if (!isBase64) docOpts.encoding = "utf8";
+        await cap.Plugins.Filesystem.writeFile(docOpts);
+      } catch (_) {}
+
+      if (cap.Plugins.Share && written && written.uri) {
+        await cap.Plugins.Share.share({
+          title: shareTitle,
+          text: shareTitle + " — Pulvixo Biometric Lab",
+          url: written.uri,
+          dialogTitle: "Save or Share " + fileName
+        });
+        showReportStatus("✅ " + fileName + " tayyar hai — Share menu se WhatsApp, Gallery, ya Files mein save karein!", true);
+        return true;
+      }
+      showReportStatus("✅ Report Documents folder mein save ho gayi: " + fileName, true);
+      return true;
+    } catch (e) {
+      showReportStatus("⚠️ Native save error: " + (e && e.message ? e.message : "Try again"), false);
+    }
+  }
+  return false;
+}
+
 async function exportReportPNG() {
   const c = renderHDReportCanvas();
   const dataUrl = c.toDataURL("image/png");
@@ -1980,25 +2072,9 @@ async function exportReportPNG() {
   img.src = dataUrl;
   box.style.display = "block";
 
-  try {
-    const cap = window.Capacitor;
-    if (cap && cap.Plugins && cap.Plugins.Filesystem) {
-      const written = await cap.Plugins.Filesystem.writeFile({
-        path: fileName,
-        data: base64Data,
-        directory: "CACHE"
-      });
-      if (cap.Plugins.Share && written && written.uri) {
-        await cap.Plugins.Share.share({
-          title: "Pulvixo Diagnostic Report",
-          text: "Pulvixo Biometric Screening Report (.PNG)",
-          url: written.uri,
-          dialogTitle: "Save or Share Pulvixo PNG Report"
-        });
-        return;
-      }
-    }
-  } catch (capErr) {}
+  if (await saveAndShareNativeFile(fileName, base64Data, true, "image/png", "Pulvixo Diagnostic Report (.PNG)")) {
+    return;
+  }
 
   try {
     if (navigator.canShare && window.File) {
@@ -2008,10 +2084,11 @@ async function exportReportPNG() {
       const file = new File([arr], fileName, { type: "image/png" });
       if (navigator.canShare({ files: [file] })) {
         await navigator.share({ title: "Pulvixo Report", files: [file] });
+        showReportStatus("✅ PNG Report shared!", true);
         return;
       }
     }
-  } catch (shareErr) {}
+  } catch (_) {}
 
   const a = document.createElement("a");
   a.href = dataUrl;
@@ -2019,21 +2096,42 @@ async function exportReportPNG() {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
+  showReportStatus("✅ PNG preview neeche ready hai (browser mein download start ho gaya).", true);
 }
 
-function exportReportHTML() {
+function buildPrintableHtmlDoc() {
   const sheetHtml = document.getElementById("labSheetContent").innerHTML;
-  const full = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Pulvixo Report</title>
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pulvixo Report</title>
   <style>body{font-family:sans-serif;padding:24px;max-width:850px;margin:auto;color:#0f172a}
   table{width:100%;border-collapse:collapse;margin:14px 0}th{background:#0f172a;color:#fff;padding:8px;text-align:left}
   td{padding:8px;border-bottom:1px solid #cbd5e1}</style></head><body>${sheetHtml}</body></html>`;
+}
+
+async function exportReportHTML() {
+  const full = buildPrintableHtmlDoc();
+  const fileName = "Pulvixo_Report_" + Date.now() + ".html";
+
+  if (await saveAndShareNativeFile(fileName, full, false, "text/html", "Pulvixo Lab Report (.HTML)")) {
+    return;
+  }
+
   const blob = new Blob([full], { type: "text/html" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = "Pulvixo_Report_" + Date.now() + ".html";
+  a.download = fileName;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
+  showReportStatus("✅ HTML Report download triggered.", true);
+}
+
+async function exportReportPrint() {
+  const cap = window.Capacitor;
+  if (cap && cap.isNativePlatform && cap.isNativePlatform()) {
+    await exportReportHTML();
+    return;
+  }
+  window.print();
 }
 </script>
 </body>
