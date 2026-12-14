@@ -48,7 +48,7 @@ jobs:
           with open("capacitor.config.json", "w", encoding="utf-8") as f:
               json.dump(cfg, f, indent=2)
           EOF
-          npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0
+          npm install @capacitor/core@^6.2.0 @capacitor/cli@^6.2.0 @capacitor/android@^6.2.0 @capacitor/filesystem@^6.0.0 @capacitor/share@^6.0.0
           rm -rf android
           npx cap add android
           npx cap sync android
